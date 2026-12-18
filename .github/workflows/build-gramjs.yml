@@ -1,0 +1,98 @@
+name: Build GramJS
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build browser bundle from the official telegram package
+        run: |
+          mkdir -p tools vendor
+          cd tools
+          cat > package.json <<'EOF'
+          {
+           "name": "echo-build",
+           "private": true,
+           "type": "module",
+           "dependencies": {
+            "telegram": "2.26.22",
+            "esbuild": "0.21.5",
+            "buffer": "6.0.3",
+            "process": "0.11.10",
+            "events": "3.3.0"
+           }
+          }
+          EOF
+          cat > build.mjs <<'EOF'
+          import { build } from 'esbuild';
+          import fs from 'fs';
+          import path from 'path';
+          import { builtinModules } from 'module';
+
+          fs.writeFileSync('stub.cjs', `
+          const noop = () => {};
+          module.exports = {
+            Socket: class {}, SocksClient: class {}, LocalStorage: class {},
+            promises: {}, existsSync: () => false, readFileSync: noop, writeFileSync: noop,
+            inspect: { custom: Symbol.for('nodejs.util.inspect.custom') }, promisify: (f) => f,
+            platform: () => 'browser', EOL: '\\n', tmpdir: () => '/', sep: '/',
+            join: (...a) => a.join('/'), resolve: (...a) => a.join('/'),
+            basename: (p) => String(p).split('/').pop(),
+            extname: (p) => { const b = String(p).split('/').pop(); const i = b.lastIndexOf('.'); return i > 0 ? b.slice(i) : ''; }
+          };
+          `);
+          fs.writeFileSync('shim.js', `
+          import { Buffer } from 'buffer';
+          import process from 'process';
+          globalThis.Buffer = globalThis.Buffer || Buffer;
+          globalThis.process = globalThis.process || process;
+          export { Buffer, process };
+          `);
+          fs.writeFileSync('entry.js', `export * from 'telegram';\n`);
+
+          const stubbed = new Set(builtinModules.concat(['socks', 'node-localstorage']));
+          const keep = new Set(['buffer', 'process', 'events']);
+          const plugin = {
+            name: 'node-shims',
+            setup(b) {
+              b.onResolve({ filter: /.*/ }, (a) => {
+                if (a.path.startsWith('.') || a.path.startsWith('/')) return;
+                const n = a.path.replace(/^node:/, '');
+                if (n === 'crypto') return { path: path.resolve('node_modules/telegram/crypto/crypto.js') };
+                if (stubbed.has(n.split('/')[0]) && !keep.has(n)) return { path: path.resolve('stub.cjs') };
+              });
+            },
+          };
+
+          await build({
+            entryPoints: ['entry.js'],
+            bundle: true,
+            platform: 'browser',
+            format: 'iife',
+            globalName: 'gramjs',
+            target: 'es2020',
+            minify: true,
+            legalComments: 'none',
+            outfile: '../vendor/telegram.js',
+            inject: ['shim.js'],
+            define: { global: 'globalThis' },
+            plugins: [plugin],
+            logLevel: 'info',
+          });
+          console.log('Built vendor/telegram.js');
+          EOF
+          npm install
+          node build.mjs
+          ls -la ../vendor
+      - name: Save bundle to the repo
+        run: |
+          git config user.name "echo-build"
+          git config user.email "echo-build@users.noreply.github.com"
+          git add vendor/telegram.js
+          git commit -m "Add GramJS browser bundle" || echo "nothing to commit"
+          git push
